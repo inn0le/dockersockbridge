@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dockersockbridge.colima</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/dockersockbridge</string>
+		<string>run</string>
+		<string>--docker-socket</string>
+		<string>/Users/R&amp;D &lt;team&gt;/.colima/default/docker.sock</string>
+		<string>--base</string>
+		<string>/tmp/dsb-colima</string>
+	</array>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/Users/R&amp;D &lt;team&gt;/.colima/default/docker.sock</key>
+			<true/>
+		</dict>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/var/log/colima-bridge.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/colima-bridge.log</string>
+</dict>
+</plist>

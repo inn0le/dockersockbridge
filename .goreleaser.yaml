@@ -1,0 +1,99 @@
+version: 2
+
+project_name: dockersockbridge
+
+builds:
+  - id: dockersockbridge
+    main: ./cmd/dockersockbridge
+    binary: dockersockbridge
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+    goarch:
+      - arm64
+      - amd64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - formats:
+      - tar.gz
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+homebrew_casks:
+  - name: dockersockbridge
+    binaries:
+      - dockersockbridge
+    repository:
+      owner: inn0le
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Casks
+    homepage: https://github.com/inn0le/dockersockbridge
+    description: Expose published ports of labelled Docker containers as Unix sockets
+    commit_msg_template: "dockersockbridge {{ .Tag }}"
+    # The binary is not signed or notarized. Without this step Gatekeeper
+    # blocks the first run of a quarantined download.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/dockersockbridge"]
+          end
+    # launchctl sits under zap, not uninstall: Homebrew runs uninstall on
+    # every upgrade as well, which would unload the agent each time.
+    #
+    # There is no "delete" for /tmp/dockersockbridge: Homebrew runs delete
+    # through sudo, which asks for a password (or fails without a terminal)
+    # and aborts the zap halfway. The directory holds no sockets once the
+    # agent is unloaded and disappears with the next reboot.
+    zap:
+      launchctl:
+        - dockersockbridge
+      trash:
+        - ~/Library/LaunchAgents/dockersockbridge.plist
+        - ~/Library/Logs/dockersockbridge.log
+    # Homebrew renders this as a squiggly heredoc, where a backslash at the
+    # end of a line joins it with the next: commands stay on one line.
+    caveats: |
+      dockersockbridge runs as a launchd agent. Set it up once:
+
+        dockersockbridge plist --docker-socket <socket> > ~/Library/LaunchAgents/dockersockbridge.plist
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dockersockbridge.plist
+
+      and check that it is loaded:
+
+        launchctl print gui/$(id -u)/dockersockbridge | grep -E 'state|runs'
+
+      <socket> is the real Docker socket file, not a symlink such as
+      /var/run/docker.sock: the plist command refuses a symlink, prints the
+      real path and leaves the redirected file empty.
+
+        OrbStack        ~/.orbstack/run/docker.sock
+        Docker Desktop  ~/.docker/run/docker.sock        (from its documentation, not verified)
+        Colima          ~/.colima/default/docker.sock    (from its documentation, not verified)
+
+      After "brew upgrade" there is nothing to do: the agent notices the new
+      binary within about 20 seconds and restarts itself.
+
+      Before "brew uninstall", stop it and remove its definition
+      ("brew uninstall --zap" does this for you):
+
+        launchctl bootout gui/$(id -u)/dockersockbridge
+        rm ~/Library/LaunchAgents/dockersockbridge.plist

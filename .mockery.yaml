@@ -1,0 +1,26 @@
+# Mocks live next to the tests that use them, in the package under test, and
+# use the matryer (moq-style) template: plain function fields, no assertion
+# library.
+all: false
+template: matryer
+dir: "{{.InterfaceDir}}"
+filename: mocks_test.go
+pkgname: "{{.SrcPackageName}}"
+structname: "Mock{{.InterfaceName}}"
+force-file-write: true
+formatter: goimports
+
+packages:
+  github.com/inn0le/dockersockbridge/internal/supervisor:
+    interfaces:
+      Session:
+      Subscription:
+      Reconciler:
+  # A listener whose Accept can be scripted to fail, for the proxy's accept
+  # loop.
+  net:
+    config:
+      dir: internal/proxy
+      pkgname: proxy
+    interfaces:
+      Listener:

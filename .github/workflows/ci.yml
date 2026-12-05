@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # macOS only: the tool targets macOS, and the tests rely on its limits
+    # for Unix socket paths.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Prints the proposed patch and exits non-zero when there is one.
+      - name: go fix
+        run: go fix -diff ./...
+      - name: lint (includes gofmt and goimports)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+      - name: test
+        run: go test -race ./...
