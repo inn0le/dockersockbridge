@@ -16,9 +16,11 @@ import (
 	"github.com/inn0le/dockersockbridge/internal/spec"
 )
 
-// slowCall is the duration above which a Docker call is logged. The numbers
-// show how the engine behaves after sleep and under load, which is what the
-// timeouts below have to be tuned against.
+// slowCall is the duration above which a Docker call that succeeded is
+// logged. The numbers show how the engine behaves after sleep and under load,
+// which is what the timeouts below have to be tuned against. A call that
+// failed is not logged here: its error goes to the caller, who decides how
+// loudly to report it. A frozen engine would otherwise add a line per call.
 const slowCall = time.Second
 
 // timeouts bounds the calls to the engine. Every start, stop and restart of
@@ -185,12 +187,13 @@ func (c *Client) detail(ctx context.Context, item container.Summary, ctr Contain
 func (c *Client) list(ctx context.Context) ([]container.Summary, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeouts.call)
 	defer cancel()
-	defer c.observe("container list", time.Now())
 
+	start := time.Now()
 	res, err := c.api.ContainerList(ctx, client.ContainerListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing containers: %w", err)
 	}
+	c.observe("container list", start)
 	return res.Items, nil
 }
 
@@ -202,8 +205,8 @@ type startTime struct {
 func (c *Client) startedAt(ctx context.Context, item container.Summary) (startTime, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeouts.call)
 	defer cancel()
-	defer c.observe("container inspect", time.Now())
 
+	start := time.Now()
 	res, err := c.api.ContainerInspect(ctx, item.ID, client.ContainerInspectOptions{})
 	if cerrdefs.IsNotFound(err) {
 		return startTime{}, nil
@@ -211,6 +214,7 @@ func (c *Client) startedAt(ctx context.Context, item container.Summary) (startTi
 	if err != nil {
 		return startTime{}, fmt.Errorf("inspecting container %s: %w", item.ID, err)
 	}
+	c.observe("container inspect", start)
 	state := res.Container.State
 	if state == nil || !state.Running {
 		return startTime{}, nil
@@ -237,8 +241,8 @@ func (c *Client) imageLabels(ctx context.Context, imageID string) (imageLabels, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeouts.call)
 	defer cancel()
-	defer c.observe("image inspect", time.Now())
 
+	start := time.Now()
 	res, err := c.api.ImageInspect(ctx, imageID)
 	if cerrdefs.IsNotFound(err) {
 		return imageLabels{}, nil
@@ -246,6 +250,7 @@ func (c *Client) imageLabels(ctx context.Context, imageID string) (imageLabels, 
 	if err != nil {
 		return imageLabels{}, fmt.Errorf("inspecting image %s: %w", imageID, err)
 	}
+	c.observe("image inspect", start)
 	var labels map[string]string
 	if res.Config != nil {
 		labels = res.Config.Labels

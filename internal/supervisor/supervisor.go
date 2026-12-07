@@ -48,16 +48,11 @@ const (
 	minBackoff = time.Second
 	maxBackoff = 30 * time.Second
 
-	// refreshRetry is the pause before a snapshot that timed out is taken
-	// again.
-	refreshRetry = time.Second
-
-	// maxTimeouts is the number of consecutive timed-out calls that counts
-	// as a lost connection. A single timeout on a live event stream closes
-	// nothing: in every experiment a real engine stop broke the stream
-	// first, so a lone timeout is more likely a hiccup (wake from sleep,
-	// load) than an outage.
-	maxTimeouts = 2
+	// A snapshot that timed out is taken again after refreshRetry; the pause
+	// doubles with every further timeout up to maxRefreshRetry, so that an
+	// engine that stays frozen is not asked every second.
+	refreshRetry    = time.Second
+	maxRefreshRetry = 30 * time.Second
 )
 
 // Prober checks on the engine cheaply.

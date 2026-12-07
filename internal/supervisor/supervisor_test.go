@@ -125,9 +125,13 @@ func (e *engine) lastStream() *stream {
 }
 
 func (e *engine) logged(substr string) bool {
+	return e.logCount(substr) > 0
+}
+
+func (e *engine) logCount(substr string) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return strings.Contains(e.logs.String(), substr)
+	return strings.Count(e.logs.String(), substr)
 }
 
 // Write collects the supervisor's log.
@@ -656,19 +660,30 @@ func TestTickDuringSnapshotRetryDoesNotBlameTheStream(t *testing.T) {
 
 		advance(300 * time.Millisecond) // the tick: the list works and differs
 		expectCalls(t, e, "list", 1)
+		if e.logged("docker answers again") {
+			t.Error("a list that got through was taken for a recovery while the snapshot is still due")
+		}
 
-		// The retry times out too. The successful list in between must not
-		// have reset the count: this is the second timeout in a row, a loss.
-		// The new session takes its own first snapshot right away.
+		// The retry times out too; the next one, two seconds later, works.
 		advance(refreshRetry - 300*time.Millisecond)
-		expectCalls(t, e, "session", 2)
+		expectCalls(t, e, "snapshot", 3)
+		e.set(func(e *engine) { e.snapshotErr = nil })
+		advance(2 * refreshRetry)
 		expectCalls(t, e, "snapshot", 4)
+		expectCalls(t, e, "apply", 2)
+		if got := e.logCount("docker answers again"); got != 1 {
+			t.Errorf("the recovery was logged %d times, want 1", got)
+		}
 
-		// And the stream, which did deliver the event, is never blamed.
+		// The stream, which did deliver the event, is never blamed, and the
+		// session went on with its sockets throughout.
 		advance(eventGrace)
 		if e.logged("event stream may be dead") {
 			t.Error("a live stream was declared dead")
 		}
+		expectCalls(t, e, "subscribe", 1)
+		expectCalls(t, e, "session", 1)
+		expectCalls(t, e, "closeall", 0)
 		r.mustBeRunning()
 	})
 }
@@ -736,8 +751,8 @@ func TestFailedFirstSnapshotOfReconnectClosesSockets(t *testing.T) {
 		e.set(func(e *engine) { e.snapshotErr = errTimeout })
 		e.firstStream().end(errRefused)
 
-		// Nothing is forgiven while a session is being opened, not even a
-		// first timeout: the immediate attempt failed.
+		// Nothing is forgiven while a session is being opened, a timeout
+		// included: the immediate attempt failed.
 		expectCalls(t, e, "session", 2)
 		expectCalls(t, e, "closeall", 1)
 
@@ -822,41 +837,64 @@ func TestCancellationOutsideASession(t *testing.T) {
 	})
 }
 
-func TestSingleListTimeoutIsForgiven(t *testing.T) {
+func TestListTimeoutsNeverEndTheSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		e := &engine{}
+		// What a sleeping Mac looks like from inside: the event stream stays
+		// open while every list request times out, for hours.
+		e := &engine{listErr: errTimeout}
 		r := start(t, e)
 
-		e.set(func(e *engine) { e.listErr = errTimeout })
-		advance(tickInterval)
+		advance(20 * tickInterval)
+		expectCalls(t, e, "list", 20)
 		expectCalls(t, e, "session", 1)
 		expectCalls(t, e, "closeall", 0)
+		if got := e.logCount("docker does not answer in time"); got != 1 {
+			t.Errorf("the silence was logged %d times, want 1", got)
+		}
 
-		// A successful call in between resets the count.
 		e.set(func(e *engine) { e.listErr = nil })
 		advance(tickInterval)
+		if got := e.logCount("docker answers again"); got != 1 {
+			t.Errorf("the recovery was logged %d times, want 1", got)
+		}
+
+		// A new silence is a new period and is reported again.
 		e.set(func(e *engine) { e.listErr = errTimeout })
-		advance(tickInterval)
+		advance(2 * tickInterval)
+		if got := e.logCount("docker does not answer in time"); got != 2 {
+			t.Errorf("silences were logged %d times, want 2", got)
+		}
 		expectCalls(t, e, "session", 1)
 		expectCalls(t, e, "closeall", 0)
 		r.mustBeRunning()
 	})
 }
 
-func TestSecondListTimeoutInARowIsALoss(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e := &engine{listErr: errTimeout}
-		r := start(t, e)
+func TestLossDuringSilenceIsStillALoss(t *testing.T) {
+	t.Run("the stream ends", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := &engine{listErr: errTimeout}
+			r := start(t, e)
+			advance(2 * tickInterval)
+			expectCalls(t, e, "session", 1)
 
-		advance(tickInterval)
-		expectCalls(t, e, "session", 1)
+			e.firstStream().end(nil)
+			expectCalls(t, e, "session", 2)
+			r.mustBeRunning()
+		})
+	})
+	t.Run("a call fails outright", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := &engine{listErr: errTimeout}
+			r := start(t, e)
+			advance(2 * tickInterval)
+			expectCalls(t, e, "session", 1)
 
-		advance(tickInterval)
-		// The session was old enough for an immediate reconnect, which
-		// succeeds, so the sockets stay.
-		expectCalls(t, e, "session", 2)
-		expectCalls(t, e, "closeall", 0)
-		r.mustBeRunning()
+			e.set(func(e *engine) { e.listErr = errRefused })
+			advance(tickInterval)
+			expectCalls(t, e, "session", 2)
+			r.mustBeRunning()
+		})
 	})
 }
 
@@ -893,19 +931,205 @@ func TestSnapshotTimeoutIsRetried(t *testing.T) {
 	})
 }
 
-func TestSecondSnapshotTimeoutInARowIsALoss(t *testing.T) {
+func TestSnapshotTransportErrorIsALoss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := &engine{}
 		r := start(t, e)
 		advance(15 * time.Second)
 
+		// Only a timeout is forgiven: an outright failure ends the session.
+		e.set(func(e *engine) { e.snapshotErr = errRefused })
+		e.firstStream().fire()
+		advance(debounceQuiet)
+		expectCalls(t, e, "session", 2)
+		r.mustBeRunning()
+	})
+}
+
+func TestEventDuringRetryTakesTheSnapshotSooner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &engine{}
+		r := start(t, e)
+
+		// Three timeouts in a row: the next retry is four seconds away.
+		e.set(func(e *engine) { e.snapshotErr = errTimeout })
+		e.firstStream().fire()
+		advance(debounceQuiet + 3*time.Second)
+		expectCalls(t, e, "snapshot", 4)
+
+		// A new event does not wait for it.
+		e.set(func(e *engine) { e.snapshotErr = nil })
+		e.firstStream().fire()
+		advance(debounceQuiet)
+		expectCalls(t, e, "snapshot", 5)
+		expectCalls(t, e, "apply", 2)
+
+		// And the retry it replaced never fires.
+		advance(maxRefreshRetry)
+		expectCalls(t, e, "snapshot", 5)
+		r.mustBeRunning()
+	})
+}
+
+func TestListAndSnapshotTimingOutTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &engine{}
+		r := start(t, e)
+		advance(tickInterval - time.Second)
+
+		e.set(func(e *engine) {
+			e.snapshotErr = errTimeout
+			e.listErr = errTimeout
+		})
+		e.firstStream().fire()
+		advance(3 * tickInterval)
+		expectCalls(t, e, "session", 1)
+		expectCalls(t, e, "closeall", 0)
+		if got := e.logCount("docker does not answer in time"); got != 1 {
+			t.Errorf("the silence was logged %d times, want 1", got)
+		}
+
+		// The list recovers first. That alone is not a recovery: the
+		// snapshot is what the sockets are waiting for.
+		e.set(func(e *engine) { e.listErr = nil })
+		advance(tickInterval)
+		if e.logged("docker answers again") {
+			t.Error("a recovery was logged while the snapshot still times out")
+		}
+
+		e.set(func(e *engine) { e.snapshotErr = nil })
+		advance(maxRefreshRetry)
+		expectCalls(t, e, "apply", 2)
+		if got := e.logCount("docker answers again"); got != 1 {
+			t.Errorf("the recovery was logged %d times, want 1", got)
+		}
+		r.mustBeRunning()
+	})
+}
+
+func TestChangeMissedDuringSilenceIsCaughtAfterwards(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The night as it is meant to go: the engine is frozen, the stream
+		// dies quietly, a container changes, the engine comes back.
+		e := &engine{state: "v1", listErr: errTimeout}
+		r := start(t, e)
+		advance(5 * tickInterval)
+
+		e.set(func(e *engine) {
+			e.state = "v2"
+			e.listErr = nil
+		})
+		advance(tickInterval)
+		if got := e.logCount("docker answers again"); got != 1 {
+			t.Errorf("the recovery was logged %d times, want 1", got)
+		}
+		expectCalls(t, e, "subscribe", 1)
+
+		advance(eventGrace)
+		expectCalls(t, e, "subscribe", 2)
+		expectCalls(t, e, "apply", 2)
+		expectCalls(t, e, "session", 1)
+		expectCalls(t, e, "closeall", 0)
+		r.mustBeRunning()
+	})
+}
+
+func TestResubscribeTimeoutIsForgiven(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &engine{state: "v1"}
+		r := start(t, e)
+
+		e.set(func(e *engine) {
+			e.state = "v2"
+			e.subscribeErr = errTimeout
+		})
+		advance(tickInterval + eventGrace)
+		expectCalls(t, e, "subscribe", 2)
+		expectCalls(t, e, "session", 1)
+		expectCalls(t, e, "closeall", 0)
+		if e.firstStream().ctx.Err() != nil {
+			t.Error("the old subscription was cancelled although the new one never came up")
+		}
+
+		// The next tick sees the same difference and tries again.
+		e.set(func(e *engine) { e.subscribeErr = nil })
+		advance(tickInterval)
+		expectCalls(t, e, "subscribe", 3)
+		expectCalls(t, e, "apply", 2)
+		expectCalls(t, e, "session", 1)
+		r.mustBeRunning()
+	})
+}
+
+func TestSilentChangeWhoseSnapshotTimesOutIsRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &engine{state: "v1"}
+		r := start(t, e)
+
+		e.set(func(e *engine) {
+			e.state = "v2"
+			e.snapshotErr = errTimeout
+		})
+		advance(tickInterval + eventGrace)
+		expectCalls(t, e, "subscribe", 2)
+		expectCalls(t, e, "snapshot", 2)
+		expectCalls(t, e, "session", 1)
+
+		e.set(func(e *engine) { e.snapshotErr = nil })
+		advance(refreshRetry)
+		expectCalls(t, e, "snapshot", 3)
+		expectCalls(t, e, "apply", 2)
+		expectCalls(t, e, "subscribe", 2)
+		if got := e.logCount("event stream may be dead"); got != 1 {
+			t.Errorf("the dead stream was reported %d times, want 1", got)
+		}
+		expectCalls(t, e, "session", 1)
+		expectCalls(t, e, "closeall", 0)
+		r.mustBeRunning()
+	})
+}
+
+func TestSnapshotRetriesBackOffAndNeverEndTheSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &engine{}
+		r := start(t, e)
+
 		e.set(func(e *engine) { e.snapshotErr = errTimeout })
 		e.firstStream().fire()
 		advance(debounceQuiet)
-		expectCalls(t, e, "session", 1)
+		expectCalls(t, e, "snapshot", 2)
 
+		// Retries after 1, 2, 4, 8 and 16 seconds, then every 30.
+		want := 2
+		for _, pause := range []time.Duration{1, 2, 4, 8, 16, 30, 30} {
+			advance(pause*time.Second - time.Millisecond)
+			expectCalls(t, e, "snapshot", want)
+			advance(time.Millisecond)
+			want++
+			expectCalls(t, e, "snapshot", want)
+		}
+		expectCalls(t, e, "apply", 1)
+		expectCalls(t, e, "session", 1)
+		expectCalls(t, e, "closeall", 0)
+		if got := e.logCount("docker does not answer in time"); got != 1 {
+			t.Errorf("the silence was logged %d times, want 1", got)
+		}
+
+		e.set(func(e *engine) { e.snapshotErr = nil })
+		advance(maxRefreshRetry)
+		expectCalls(t, e, "apply", 2)
+		if got := e.logCount("docker answers again"); got != 1 {
+			t.Errorf("the recovery was logged %d times, want 1", got)
+		}
+
+		// After a recovery the pause starts from one second again.
+		snapshots := e.calls("snapshot")
+		e.set(func(e *engine) { e.snapshotErr = errTimeout })
+		e.firstStream().fire()
+		advance(debounceQuiet)
+		expectCalls(t, e, "snapshot", snapshots+1)
 		advance(refreshRetry)
-		expectCalls(t, e, "session", 2)
+		expectCalls(t, e, "snapshot", snapshots+2)
 		r.mustBeRunning()
 	})
 }

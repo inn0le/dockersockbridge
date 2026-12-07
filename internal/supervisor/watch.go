@@ -27,16 +27,19 @@ type watch struct {
 	established time.Time
 	// lastSeen is the fingerprint of the last applied snapshot.
 	lastSeen docker.Fingerprint
-	// timeouts counts consecutive timed-out calls.
-	timeouts int
+	// silent is set while calls to the engine time out although the event
+	// stream is open. It limits the log to one line per such period.
+	silent bool
 
 	// refresh fires when a snapshot is due: after an event, or as the retry
 	// of a snapshot that timed out. It is armed from the moment an event
 	// arrives until the snapshot starts, so while it is non-nil a list that
 	// differs from lastSeen has its explanation on the way. pendingSince is
-	// the time of the first event of the current burst.
+	// the time of the first event of the current burst; retryIn is the pause
+	// before the next retry, zero when the last snapshot did not time out.
 	refresh      <-chan time.Time
 	pendingSince time.Time
+	retryIn      time.Duration
 	// grace fires when a list disagreed with lastSeen and no event came to
 	// explain it.
 	grace <-chan time.Time
@@ -169,10 +172,12 @@ func (w *watch) takeSnapshot(ctx context.Context) error {
 		if lost := w.callFailed(ctx, "snapshot", err); lost != nil {
 			return lost
 		}
-		w.refresh = time.After(refreshRetry)
+		w.retryIn = min(max(2*w.retryIn, refreshRetry), maxRefreshRetry)
+		w.refresh = time.After(w.retryIn)
 		return nil
 	}
-	w.timeouts = 0
+	w.retryIn = 0
+	w.answered()
 	return w.apply(ctx, snap)
 }
 
@@ -186,13 +191,13 @@ func (w *watch) onTick(ctx context.Context) error {
 	}
 	if w.refresh != nil {
 		// A snapshot is already due, so the sockets are about to be
-		// rebuilt from fresh data whatever this list says. The timeout
-		// count is left alone as well: if the pending snapshot is the
-		// retry of one that timed out, a quick list in between must not
-		// turn its second timeout into a first one.
+		// rebuilt from fresh data whatever this list says. If that
+		// snapshot is the retry of one that timed out, a list that got
+		// through does not mean the engine is well either: it is the
+		// snapshot that decides.
 		return nil
 	}
-	w.timeouts = 0
+	w.answered()
 	if seen == w.lastSeen || w.grace != nil {
 		return nil
 	}
@@ -209,25 +214,45 @@ func (w *watch) onSilentChange(ctx context.Context) error {
 	w.grace = nil
 	w.logger.Warn("containers changed without an event: the event stream may be dead, subscribing again")
 	if err := w.subscribe(ctx); err != nil {
-		w.logger.Warn("subscribing to docker events failed", "error", err)
-		return errLost
+		// A timeout leaves the old subscription in place and is forgiven
+		// like any other; the next tick sees the same difference and
+		// brings the session back here.
+		return w.callFailed(ctx, "subscribe", err)
 	}
 	return w.takeSnapshot(ctx)
 }
 
-// callFailed decides whether a failed List or Snapshot ends the session. It
-// returns errLost if so and nil if the failure is forgiven.
+// callFailed decides whether a failed List, Snapshot or re-subscription ends
+// the session. It returns errLost if so and nil if the failure is forgiven.
+//
+// A timeout is always forgiven while the event stream is open, however many
+// follow each other. An engine that accepts the request and then says nothing
+// is frozen rather than gone: that is what a sleeping Mac looks like during
+// its brief wake-ups, when the VM gets no time to answer. Counting two
+// timeouts as a loss closed every socket for the night and dropped the
+// connections that were open through them. A real stop of the engine ends the
+// event stream or fails with a transport error, and both still end the
+// session.
 func (w *watch) callFailed(ctx context.Context, call string, err error) error {
 	if ctx.Err() != nil {
 		return errLost
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		w.timeouts++
-		if w.timeouts < maxTimeouts {
-			w.logger.Warn("docker call timed out, sockets stay open", "call", call, "error", err)
-			return nil
-		}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		w.logger.Warn("docker call failed", "call", call, "error", err)
+		return errLost
 	}
-	w.logger.Warn("docker call failed", "call", call, "error", err)
-	return errLost
+	if !w.silent {
+		w.silent = true
+		w.logger.Warn("docker does not answer in time; the event stream is open, sockets stay as they are",
+			"call", call, "error", err)
+	}
+	return nil
+}
+
+// answered records that the engine replied in time again.
+func (w *watch) answered() {
+	if w.silent {
+		w.silent = false
+		w.logger.Info("docker answers again")
+	}
 }
