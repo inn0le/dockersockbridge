@@ -2,7 +2,7 @@
 
 Details that do not fit into the README: exact rules, edge cases, and what was actually tried and seen while the tool was built.
 
-The observations are a record, not a promise. They were made between 5 and 7 December 2026 on macOS 27.2.1 with OrbStack 2.2.5 and Claude Code 2.1.337, most of them in a single run. Where the code depends on one of them, the same reason is written as a comment next to the constant or rule.
+The observations are a record, not a promise. They were made between 5 and 8 December 2026 on macOS 27.2.1 with OrbStack 2.2.5 and Claude Code 2.1.337, most of them in a single run. Where the code depends on one of them, the same reason is written as a comment next to the constant or rule.
 
 ## Why a Unix socket
 
@@ -117,7 +117,7 @@ The agent is driven by `KeepAlive.PathState` on the Docker socket file alone; th
 - A real night (v0.1.0): during its brief wake-ups ("dark wakes") the Mac lets the engine VM run too little to answer. Calls timed out although the event stream stayed open. The rule at the time, "a second timeout in a row means the connection is lost", closed every socket for more than six hours and wrote 39 log lines.
 - The rule since then: while the event stream is open, a timeout of a list, a snapshot or a re-subscription never ends the session. The sockets stay as they are, a snapshot that timed out is retried with pauses growing from 1 to 30 seconds, and the log gets one line when the silence begins (`docker does not answer in time; ...`) and one when it ends (`docker answers again`). A real stop of the engine ends the event stream or fails with a transport error, and both still end the session.
 - What the rule costs: if an engine hangs for good while keeping the event stream open, the sockets stay stale for as long as it does.
-- As of 7 December 2026 the new rule is covered by tests and has not yet been through a real night.
+- A night with the new rule (v0.1.1, about eight hours asleep, a dark wake roughly every quarter of an hour, the longest three minutes): the log got one `docker does not answer in time` line when the Mac fell asleep and one `docker answers again` when it woke up. No socket was closed and the process was not restarted. The first container list after waking took 8 seconds.
 
 ## `/tmp` cleanup
 
